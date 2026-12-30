@@ -1,0 +1,57 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index e1f2414..3c0c441 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -58,6 +58,10 @@ jobs:
+           load: true
+           pull: true
+           tags: ${{ env.IMAGE }}
++      - name: Check that the container serves the app
++        run: |
++          docker run -d --name web --read-only --tmpfs /tmp -p 8080:8080 "$IMAGE"
++          curl -fsS --retry 5 --retry-all-errors --retry-delay 1 http://localhost:8080/ || { docker logs web; exit 1; }
+       - name: Trivy (image)
+         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+         with:
+diff --git a/Dockerfile b/Dockerfile
+index 7760bbb..c8a63b9 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -5,10 +5,10 @@ RUN npm ci
+ COPY . .
+ RUN npm run build
+ 
+-FROM nginxinc/nginx-unprivileged:stable-alpine
+-# take Alpine security fixes that the base image does not have yet
+-USER root
+-RUN apk upgrade --no-cache
++FROM alpine:3.24
++RUN apk upgrade --no-cache && apk add --no-cache nginx
++COPY nginx.conf /etc/nginx/nginx.conf
+ COPY --from=build /app/dist /usr/share/nginx/html
+ USER 101
+ EXPOSE 8080
++CMD ["nginx", "-e", "stderr", "-g", "daemon off;"]
+diff --git a/nginx.conf b/nginx.conf
+new file mode 100644
+index 0000000..d451014
+--- /dev/null
++++ b/nginx.conf
+@@ -0,0 +1,17 @@
++pid /tmp/nginx.pid;
++error_log stderr;
++events {}
++http {
++    include /etc/nginx/mime.types;
++    access_log /dev/stdout;
++    # the root filesystem is read-only in Kubernetes, so temp files go to /tmp
++    client_body_temp_path /tmp/client;
++    proxy_temp_path /tmp/proxy;
++    fastcgi_temp_path /tmp/fastcgi;
++    uwsgi_temp_path /tmp/uwsgi;
++    scgi_temp_path /tmp/scgi;
++    server {
++        listen 8080;
++        root /usr/share/nginx/html;
++    }
++}

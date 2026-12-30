@@ -58,6 +58,10 @@ jobs:
           load: true
           pull: true
           tags: ${{ env.IMAGE }}
+      - name: Check that the container serves the app
+        run: |
+          docker run -d --name web --read-only --tmpfs /tmp -p 8080:8080 "$IMAGE"
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 1 http://localhost:8080/ || { docker logs web; exit 1; }
       - name: Trivy (image)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
