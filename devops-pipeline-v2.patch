@@ -1,0 +1,337 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..0e4f06c
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,3 @@
++.git
++node_modules
++dist
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+new file mode 100644
+index 0000000..56626d3
+--- /dev/null
++++ b/.github/dependabot.yml
+@@ -0,0 +1,14 @@
++version: 2
++updates:
++  - package-ecosystem: npm
++    directory: /
++    schedule: { interval: monthly }
++    cooldown: { default-days: 14 }
++  - package-ecosystem: github-actions
++    directory: /
++    schedule: { interval: monthly }
++    cooldown: { default-days: 14 }
++  - package-ecosystem: docker
++    directory: /
++    schedule: { interval: monthly }
++    cooldown: { default-days: 14 }
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..e1f2414
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,83 @@
++name: CI/CD
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  quality:
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with: { persist-credentials: false }
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
++        with: { node-version: 24, cache: npm }
++      - run: npm ci
++      - run: npm run lint
++      - run: npm run build
++
++  scan:
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with: { persist-credentials: false }
++      - name: Trivy (dependencies, secrets, Dockerfile and Kubernetes)
++        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
++        with:
++          scan-type: fs
++          scanners: vuln,secret,misconfig
++          severity: HIGH,CRITICAL
++          ignore-unfixed: true
++          exit-code: '1'
++
++  image:
++    needs: [quality, scan]
++    runs-on: ubuntu-latest
++    timeout-minutes: 20
++    permissions:
++      contents: write   # commit the new image tag
++      packages: write   # push to ghcr.io
++    concurrency:
++      group: image-${{ github.ref }}
++    env:
++      IMAGE: ghcr.io/mierule7/argocd-training:${{ github.sha }}
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: ${{ github.event_name == 'push' }}
++      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
++      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
++        with:
++          context: .
++          load: true
++          pull: true
++          tags: ${{ env.IMAGE }}
++      - name: Trivy (image)
++        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
++        with:
++          image-ref: ${{ env.IMAGE }}
++          severity: HIGH,CRITICAL
++          ignore-unfixed: true
++          exit-code: '1'
++      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
++        if: github.event_name == 'push'
++        with:
++          registry: ghcr.io
++          username: ${{ github.actor }}
++          password: ${{ secrets.GITHUB_TOKEN }}
++      - name: Push the scanned image and update the manifests
++        if: github.event_name == 'push'
++        run: |
++          docker push "$IMAGE"
++          sed -i "s/newTag: .*/newTag: \"$GITHUB_SHA\"/" k8s/kustomization.yaml
++          git config user.name "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git commit -am "deploy: ${GITHUB_SHA::7} [skip ci] [skip render]"
++          git pull --rebase
++          git push
+diff --git a/.github/workflows/codeql.yml b/.github/workflows/codeql.yml
+new file mode 100644
+index 0000000..ee0bcaf
+--- /dev/null
++++ b/.github/workflows/codeql.yml
+@@ -0,0 +1,26 @@
++name: CodeQL
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++  schedule:
++    - cron: '0 3 * * 1'
++
++permissions:
++  contents: read
++  security-events: write
++  actions: read
++
++jobs:
++  analyze:
++    runs-on: ubuntu-latest
++    strategy:
++      matrix:
++        language: [javascript-typescript, actions]
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with: { persist-credentials: false }
++      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
++        with: { languages: '${{ matrix.language }}', build-mode: none }
++      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 0000000..df7e315
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,11 @@
++FROM node:24-alpine AS build
++WORKDIR /app
++COPY package*.json ./
++RUN npm ci
++COPY . .
++RUN npm run build
++
++FROM nginxinc/nginx-unprivileged:stable-alpine
++COPY --from=build /app/dist /usr/share/nginx/html
++USER 101
++EXPOSE 8080
+diff --git a/argocd/application.yaml b/argocd/application.yaml
+new file mode 100644
+index 0000000..007af44
+--- /dev/null
++++ b/argocd/application.yaml
+@@ -0,0 +1,20 @@
++apiVersion: argoproj.io/v1alpha1
++kind: Application
++metadata:
++  name: devops-explorer
++  namespace: argocd
++spec:
++  project: default
++  source:
++    repoURL: https://github.com/mierule7/ArgoCD-Training.git
++    targetRevision: main
++    path: k8s
++  destination:
++    server: https://kubernetes.default.svc
++    namespace: devops-explorer
++  syncPolicy:
++    automated:
++      prune: true
++      selfHeal: true
++    syncOptions:
++      - CreateNamespace=true
+diff --git a/k8s/deployment.yaml b/k8s/deployment.yaml
+new file mode 100644
+index 0000000..4577cd1
+--- /dev/null
++++ b/k8s/deployment.yaml
+@@ -0,0 +1,47 @@
++apiVersion: apps/v1
++kind: Deployment
++metadata:
++  name: devops-explorer
++spec:
++  replicas: 2
++  selector:
++    matchLabels:
++      app: devops-explorer
++  template:
++    metadata:
++      labels:
++        app: devops-explorer
++    spec:
++      automountServiceAccountToken: false
++      securityContext:
++        runAsNonRoot: true
++        runAsUser: 101
++        runAsGroup: 101
++        seccompProfile:
++          type: RuntimeDefault
++      volumes:
++        - name: tmp
++          emptyDir: {}
++      containers:
++        - name: web
++          image: ghcr.io/mierule7/argocd-training
++          securityContext:
++            allowPrivilegeEscalation: false
++            readOnlyRootFilesystem: true
++            capabilities:
++              drop: [ALL]
++          volumeMounts:
++            - name: tmp
++              mountPath: /tmp
++          ports:
++            - containerPort: 8080
++          readinessProbe:
++            httpGet:
++              path: /
++              port: 8080
++          resources:
++            requests:
++              cpu: 10m
++              memory: 32Mi
++            limits:
++              memory: 64Mi
+diff --git a/k8s/kustomization.yaml b/k8s/kustomization.yaml
+new file mode 100644
+index 0000000..2777b89
+--- /dev/null
++++ b/k8s/kustomization.yaml
+@@ -0,0 +1,6 @@
++resources:
++  - deployment.yaml
++  - service.yaml
++images:
++  - name: ghcr.io/mierule7/argocd-training
++    newTag: latest
+diff --git a/k8s/service.yaml b/k8s/service.yaml
+new file mode 100644
+index 0000000..9067379
+--- /dev/null
++++ b/k8s/service.yaml
+@@ -0,0 +1,10 @@
++apiVersion: v1
++kind: Service
++metadata:
++  name: devops-explorer
++spec:
++  selector:
++    app: devops-explorer
++  ports:
++    - port: 80
++      targetPort: 8080
+diff --git a/package-lock.json b/package-lock.json
+index 43429f9..ee9af8a 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -519,9 +519,9 @@
+       }
+     },
+     "node_modules/@isaacs/nonrecursive-glob-match": {
+-      "version": "1.1.0",
+-      "resolved": "https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.0.tgz",
+-      "integrity": "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==",
++      "version": "1.1.14",
++      "resolved": "https://registry.npmjs.org/@isaacs/nonrecursive-glob-match/-/nonrecursive-glob-match-1.1.14.tgz",
++      "integrity": "sha512-eqjzNmPw1AyLqUOgS+CPLPCYk05vmZ1yXZeUg+Mv0Fg2YTCtPWVT87/Mf9Ybmhdvp4MSpUQofsme45w6pj+p9Q==",
+       "dev": true,
+       "license": "BlueOak-1.0.0"
+     },
+@@ -1419,9 +1419,9 @@
+       }
+     },
+     "node_modules/brace-expansion": {
+-      "version": "5.0.13",
+-      "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.13.tgz",
+-      "integrity": "sha512-Vh3dmFbc4wZeox7M9I/0L9GfFd83Su4+yCck/OF9Gi/P/dAHn0RT7X4K9R7gMNMhDck3DvhR6QXsnQdjjgwNvQ==",
++      "version": "5.1.6",
++      "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.1.6.tgz",
++      "integrity": "sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+@@ -1514,9 +1514,9 @@
+       "license": "MIT"
+     },
+     "node_modules/cross-spawn": {
+-      "version": "7.0.6",
+-      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
+-      "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==",
++      "version": "7.1.2",
++      "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
++      "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+@@ -2493,14 +2493,14 @@
+       }
+     },
+     "node_modules/minimatch": {
+-      "version": "11.0.9",
+-      "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.9.tgz",
+-      "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q==",
++      "version": "11.0.31",
++      "resolved": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.31.tgz",
++      "integrity": "sha512-0VVQGntbs5RFfnaw6ANgBB/l2Vxwxah4TK+yhXnTkpSpnQiBksd+msHqiZj3qhn3iTwZpFWTXZPfnOQCMTtcfA==",
+       "dev": true,
+       "license": "BlueOak-1.0.0",
+       "dependencies": {
+-        "@isaacs/nonrecursive-glob-match": "^1.1.0",
+-        "brace-expansion": "^5.0.12"
++        "@isaacs/nonrecursive-glob-match": "^1.1.14",
++        "brace-expansion": "^5.1.6"
+       },
+       "engines": {
+         "node": "20 || >=22"
