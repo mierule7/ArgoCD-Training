@@ -3,4 +3,4 @@ resources:
   - service.yaml
 images:
   - name: ghcr.io/mierule7/argocd-training
-    newTag: latest
+    newTag: "ff234daf7eb835a82d18264c5e081b3dd9fdb048"
